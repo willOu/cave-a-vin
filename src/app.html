@@ -668,6 +668,14 @@ const slotsIn = (w, id) => (w.slots || []).filter(k => slotCellar(k) === id);
 const countIn = (w, id) => slotsIn(w, id).length + (wineCellar(w) === id ? (+w.loose || 0) : 0);
 const count = w => countIn(w, curId());
 const total = w => (w.slots || []).length + (+w.loose || 0);
+const latest = w => S.wines.find(x => x.id === w.id) || w;
+const cellarName = id => S.cellars.find(c => c.id === id)?.name || "?";
+/* Add n unplaced bottles of w in cellar cid. A wine keeps its unplaced bottles in one cellar (cellarId): when it has none, the wine moves to cid; returns null when it already has unplaced bottles in another cellar. */
+function addLoosePatch(w, cid, n = 1) {
+  if (!cid || wineCellar(w) === cid) return { loose: (+w.loose || 0) + n };
+  if (!(+w.loose)) return { loose: n, cellarId: cid };
+  return null;
+}
 function occupancy() { const m = new Map(); for (const w of S.wines) for (const k of (w.slots || [])) m.set(k, w); return m; }
 function drinkState(w) {
   const a = +w.drinkFrom || 0, b = +w.drinkUntil || 0;
@@ -883,7 +891,8 @@ const T3 = { loading: null, ok: false };
 function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("load " + src)); document.head.append(s); }); }
 function loadThree() {
   if (!T3.loading) T3.loading = loadScript("https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js")
-    .then(() => loadScript("https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js")).then(() => { T3.ok = true; });
+    .then(() => loadScript("https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js")).then(() => { T3.ok = true; })
+    .catch(e => { T3.loading = null; throw e; });
   return T3.loading;
 }
 // Electric service wine cabinet (metres). Standard: bottles side by side, necks out. Quinconce: alternate bottles head-to-tail, tighter pitch.
@@ -1239,7 +1248,9 @@ function openSlot(k, w) {
     </div>`, () => {
     $("#a-drink").onclick = () => confirmDrink(w, k);
     $("#a-move").onclick = () => { close(); S.move = { wineId: w.id, from: k }; S.highlight = null; S.view = "cave"; render(); };
-    $("#a-out").onclick = () => { close(); save(() => S.db.doc("wines/" + w.id).update({ slots: (w.slots || []).filter(s => s !== k), loose: (+w.loose || 0) + 1 }), "Bouteille sortie du casier (gardée en non rangée)"); };
+    $("#a-out").onclick = () => { close(); const fw = latest(w), lp = addLoosePatch(fw, slotCellar(k) || wineCellar(fw));
+      save(() => S.db.doc("wines/" + w.id).update({ slots: (fw.slots || []).filter(s => s !== k), ...(lp || { loose: (+fw.loose || 0) + 1 }) }),
+        lp ? "Bouteille sortie du casier (gardée en non rangée)" : "Bouteille sortie du casier : comptée avec les autres non rangées de ce vin, dans « " + cellarName(wineCellar(fw)) + " »"); };
     $("#a-edit").onclick = () => openWine(w.id);
     wireLabelPic();
   });
@@ -1279,7 +1290,7 @@ function openTasting(id) {
 }
 async function drink(w, k, t) {
   const ref = S.db && S.db.doc("wines/" + w.id);
-  const patch = k ? { slots: (w.slots || []).filter(s => s !== k) } : { loose: Math.max(0, (+w.loose || 0) - 1) };
+  const patch = k ? { slots: (latest(w).slots || []).filter(s => s !== k) } : { loose: Math.max(0, (+w.loose || 0) - 1) };
   const ok = await save(() => ref.update(patch));
   if (!ok) return;
   const data = { cellarId: k ? slotCellar(k) : wineCellar(w), wineId: w.id, name: w.name, vintage: w.vintage || "", color: w.color || "autre", domain: w.domain || "", bassin: bassinOf(w) || "", ...(hasTown(w) ? { town: w.town, townDep: w.townDep || "", lat: w.lat, lon: w.lon } : {}), at: new Date().toISOString(), from: k ? slotLabel(k) : "non rangée", slot: k || "", ...(t || {}) };
@@ -1292,7 +1303,7 @@ async function restoreDrunk(d) {
   const slotOk = d.slot && rackById(d.slot.split("|")[0]) && !occupancy().has(d.slot);
   const msg = slotOk ? "Bouteille remise en " + slotLabel(d.slot) : "Bouteille remise en cave (non rangée)";
   let ok;
-  if (w) ok = await save(() => S.db.doc("wines/" + w.id).update(slotOk ? { slots: (w.slots || []).concat(d.slot) } : { loose: (+w.loose || 0) + 1 }), msg);
+  if (w) ok = await save(() => S.db.doc("wines/" + w.id).update(slotOk ? { slots: (w.slots || []).concat(d.slot) } : addLoosePatch(w, d.cellarId) || { loose: (+w.loose || 0) + 1 }), msg);
   else ok = await save(() => S.db.collection("wines").add({ name: d.name, vintage: d.vintage || "", color: d.color || "autre", domain: d.domain || "", bassin: d.bassin || "",
     ...(d.town ? { town: d.town, townDep: d.townDep || "", lat: d.lat, lon: d.lon } : {}), slots: slotOk ? [d.slot] : [], loose: slotOk ? 0 : 1, cellarId: d.cellarId || curId() || null, createdAt: new Date().toISOString() }), msg);
   if (ok && d.id) await S.db.doc("drunk/" + d.id).delete().catch(() => {});
@@ -1308,8 +1319,8 @@ function openPlace(k) {
     <p class="muted" style="margin:0;font-size:.85rem">Si le vin a des bouteilles non rangées, l'une d'elles est rangée ici. Sinon une bouteille est ajoutée au stock.</p>` : ""}`, () => {
     $("#p-new").onclick = () => openWineForm(null, k);
     const draw = () => {
-      const q = ($("#p-q")?.value || "").toLowerCase();
-      $("#p-list").innerHTML = wines.filter(w => !q || [w.name, w.domain, w.vintage, w.appellation].join(" ").toLowerCase().includes(q)).map(w =>
+      const q = norm($("#p-q")?.value || "").trim();
+      $("#p-list").innerHTML = wines.filter(w => !q || norm([w.name, w.domain, w.vintage, w.appellation].join(" ")).includes(q)).map(w =>
         `<button data-w="${w.id}"><span class="dot c-${w.color || "autre"}"></span><span class="grow">${esc(w.name)} ${esc(w.vintage || "")}<br><span class="muted" style="font-size:.8rem">${esc(w.domain || "")}</span></span>${lz(w) ? `<span class="loc">${lz(w)} à ranger</span>` : `<span class="loc">${count(w)} btl ici</span>`}</button>`).join("");
       $("#p-list").querySelectorAll("[data-w]").forEach(b => b.onclick = () => {
         const w = S.wines.find(x => x.id === b.dataset.w); close();
@@ -1332,21 +1343,24 @@ function openWine(id) {
     ${(w.slots || []).length ? `<div class="chips">${[...w.slots].sort((a, b) => (slotCellar(a) !== curId()) - (slotCellar(b) !== curId()) || a.localeCompare(b)).map(k => `<span class="loc">${esc(slotLabel(k))}</span>`).join("")}</div>` : ""}
     <div class="actions">
       ${slotsIn(w, curId()).length ? `<button class="primary" id="w-show">Voir dans la cave</button>` : ""}
-      ${+w.loose ? `<button id="w-drink">Bouteille bue (non rangée)</button>` : ""}
+      <button id="w-drink"${+w.loose ? "" : " hidden"}>Bouteille bue (non rangée)</button>
       ${labelsOf(w).length < 2 && S.assets ? `<button id="w-photo">${labelsOf(w).length ? "Ajouter la contre-étiquette" : "Ajouter des photos"}</button>` : ""}
       <button id="w-edit">Modifier</button>
     </div>`, () => {
     wireLabelPic();
     { let fav = !!w.fav, loose = +w.loose || 0, tm = null; const fb = $("#w-fav"), out = $("#w-loose");
+      // The sheet keeps its own fav and loose: actions below start from them, after saving a pending change, so nothing is overwritten with older values.
+      const now = () => ({ ...latest(w), fav, loose });
+      const flush = async () => { if (!tm) return true; clearTimeout(tm); tm = null; return save(() => S.db.doc("wines/" + w.id).update({ loose })); };
       fb.onclick = () => { fav = !fav; fb.setAttribute("aria-pressed", fav); fb.textContent = fav ? "♥" : "♡"; save(() => S.db.doc("wines/" + w.id).update({ fav }), fav ? "Ajouté aux coups de cœur" : "Retiré des coups de cœur"); };
       const step = n => { if (loose + n < 0) { toast("Aucune bouteille non rangée. Les bouteilles rangées se retirent depuis leur casier."); return; }
-        loose += n; out.textContent = loose; $("#w-minus").disabled = !loose;
-        clearTimeout(tm); tm = setTimeout(() => save(() => S.db.doc("wines/" + w.id).update({ loose }), loose + " bouteille" + (loose > 1 ? "s" : "") + " non rangée" + (loose > 1 ? "s" : "")), 500); };
-      $("#w-minus").disabled = !loose; $("#w-minus").onclick = () => step(-1); $("#w-plus").onclick = () => step(1); }
-    $("#w-photo") && ($("#w-photo").onclick = () => openWineForm(w, null, true));
+        loose += n; out.textContent = loose; $("#w-minus").disabled = !loose; $("#w-drink").hidden = !loose;
+        clearTimeout(tm); tm = setTimeout(() => (tm = null, save(() => S.db.doc("wines/" + w.id).update({ loose }), loose + " bouteille" + (loose > 1 ? "s" : "") + " non rangée" + (loose > 1 ? "s" : ""))), 500); };
+      $("#w-minus").disabled = !loose; $("#w-minus").onclick = () => step(-1); $("#w-plus").onclick = () => step(1);
+      $("#w-photo") && ($("#w-photo").onclick = async () => { if (await flush()) openWineForm(now(), null, true); });
+      $("#w-drink").onclick = async () => { if (await flush()) confirmDrink(now(), null); };
+      $("#w-edit").onclick = async () => { if (await flush()) openWineForm(now()); }; }
     $("#w-show") && ($("#w-show").onclick = () => { close(); S.highlight = w.id; S.move = null; S.view = "cave"; render(); window.scrollTo({ top: 0 }); });
-    $("#w-drink") && ($("#w-drink").onclick = () => confirmDrink(w, null));
-    $("#w-edit").onclick = () => openWineForm(w);
   });
 }
 /* Photos: wine field `labels` = up to two asset ids [étiquette, contre-étiquette]. */
@@ -1563,17 +1577,20 @@ function openWineForm(w, placeAt, focusPhoto) {
         town: town ? town.town : "", townDep: town ? town.townDep : "", lat: town ? town.lat : "", lon: town ? town.lon : "", ean,
         shop: g("shop"), boughtAt: g("boughtAt"), serveTemp: g("serveTemp"), decant: g("decant") };
       if (!data.name) return;
-      const dup = !w && !forceNew && S.wines.find(x => sameWine(x, data));
+      const dups = !w && !forceNew ? S.wines.filter(x => sameWine(x, data)) : [];
+      const dup = dups.find(x => wineCellar(x) === curId()) || dups[0];
       if (dup) {
-        const n = total(dup);
-        $("#f-confirm").innerHTML = `<div class="banner" role="alert"><p><strong>${esc(dup.name)} ${esc(dup.vintage || "")}</strong>${dup.domain ? " (" + esc(dup.domain) + ")" : ""} est déjà dans votre cave, avec ${n} bouteille${n > 1 ? "s" : ""}. Ajouter ${placeAt ? "cette bouteille" : (data.loose || 1) > 1 ? "ces " + data.loose + " bouteilles" : "cette bouteille"} à ce vin ?</p>
-          <div class="actions"><button class="primary" type="button" id="f-dup-add">Ajouter à ce vin</button><button type="button" id="f-dup-new">Créer une fiche à part</button></div></div>`;
-        $("#f-confirm").scrollIntoView({ block: "center" }); $("#f-dup-add").focus();
+        // New bottles count in the cellar on screen: unplaced ones go with the wine only if that keeps each cellar's count right
+        const n = total(dup), extra = placeAt ? data.loose : (data.loose || 1), lp = extra ? addLoosePatch(dup, curId(), extra) : {};
+        const where = wineCellar(dup) === curId() ? "dans votre cave" : "dans « " + esc(cellarName(wineCellar(dup))) + " »";
+        $("#f-confirm").innerHTML = `<div class="banner" role="alert"><p><strong>${esc(dup.name)} ${esc(dup.vintage || "")}</strong>${dup.domain ? " (" + esc(dup.domain) + ")" : ""} est déjà ${where}, avec ${n} bouteille${n > 1 ? "s" : ""}. ${lp ? `Ajouter ${placeAt ? "cette bouteille" : extra > 1 ? "ces " + extra + " bouteilles" : "cette bouteille"} à ce vin ?` : `Ses bouteilles non rangées sont comptées dans cette autre cave : créez une fiche pour « ${esc(cur()?.name || "")} » afin que chaque cave garde le bon compte.`}</p>
+          <div class="actions">${lp ? `<button class="primary" type="button" id="f-dup-add">Ajouter à ce vin</button><button type="button" id="f-dup-new">Créer une fiche à part</button>` : `<button class="primary" type="button" id="f-dup-new">Créer la fiche pour cette cave</button>`}</div></div>`;
+        $("#f-confirm").scrollIntoView({ block: "center" }); ($("#f-dup-add") || $("#f-dup-new")).focus();
         $("#f-dup-new").onclick = () => { forceNew = true; $("#f-confirm").innerHTML = ""; $("#wf").requestSubmit(); };
-        $("#f-dup-add").onclick = () => { close();
-          const patch = placeAt ? { slots: (dup.slots || []).concat(placeAt), loose: (+dup.loose || 0) + data.loose } : { loose: (+dup.loose || 0) + (data.loose || 1) };
+        $("#f-dup-add") && ($("#f-dup-add").onclick = () => { close();
+          const patch = { ...lp, ...(placeAt ? { slots: (dup.slots || []).concat(placeAt) } : {}) };
           for (const k of ["domain", "appellation", "region", "grapes", "drinkFrom", "drinkUntil", "price", "ean", "shop", "boughtAt", "serveTemp", "decant", "town", "townDep", "lat", "lon"]) if (data[k] !== "" && data[k] != null && (dup[k] === "" || dup[k] == null)) patch[k] = data[k];
-          save(() => S.db.doc("wines/" + dup.id).update(patch), placeAt ? "Ajoutée à « " + dup.name + " » et rangée en " + slotLabel(placeAt) : "Ajoutée à « " + dup.name + " »"); };
+          save(() => S.db.doc("wines/" + dup.id).update(patch), placeAt ? "Ajoutée à « " + dup.name + " » et rangée en " + slotLabel(placeAt) : "Ajoutée à « " + dup.name + " »"); });
         return;
       }
       const sub = $("#wf button[type=submit]");
@@ -1589,7 +1606,7 @@ function openWineForm(w, placeAt, focusPhoto) {
         await save(() => S.db.collection("wines").add(data), placeAt ? "Vin ajouté et rangé en " + slotLabel(placeAt) : "Vin ajouté"); }
     };
     $("#f-del") && ($("#f-del").onclick = () => {
-      $("#f-confirm").innerHTML = `<div class="banner"><p>Supprimer « ${esc(w.name)} » et ses ${count(w)} bouteille(s) de l'inventaire ? Les places occupées seront libérées.</p><button class="danger" id="f-del-ok" type="button">Supprimer</button></div>`;
+      $("#f-confirm").innerHTML = `<div class="banner"><p>Supprimer « ${esc(w.name)} » et ses ${total(w)} bouteille(s)${total(w) !== count(w) ? ` (dont ${total(w) - count(w)} dans d'autres caves)` : ""} de l'inventaire ? Les places occupées seront libérées.</p><button class="danger" id="f-del-ok" type="button">Supprimer</button></div>`;
       $("#f-del-ok").onclick = () => { close(); save(() => S.db.doc("wines/" + w.id).delete(), "Vin supprimé"); };
     });
   });
@@ -1675,7 +1692,7 @@ Réponds uniquement en JSON, en français : {"conseil": "une phrase sur le style
         return `<article class="pick-card"><span class="rank">${i + 1}</span><div><h3><span class="dot c-${w.color || "autre"}"></span>${esc(w.name)} ${esc(w.vintage || "")}</h3>
           <div class="muted">${esc([w.domain, w.appellation].filter(Boolean).join(" · "))}</div>${d ? `<span class="pill ${d[0]}">${d[1]}</span>` : ""}
           <p>${esc(c.why || "")}</p><div class="chips">${locs}${slotsIn(w, curId()).length ? `<button class="linkbtn" data-show="${w.id}">Voir dans la cave</button>` : ""}<button class="linkbtn" data-open="${w.id}">Fiche</button></div></div></article>`; }).join("")}</div>` : `<p class="muted">Aucun vin de la cave ne s'impose pour ce plat.</p>`}`;
-      out.querySelectorAll("[data-show]").forEach(b => b.onclick = () => { S.highlight = b.dataset.show; S.move = null; renderRacks(); $("#racks").scrollIntoView({ behavior: "smooth", block: "start" }); });
+      out.querySelectorAll("[data-show]").forEach(b => b.onclick = () => { S.highlight = b.dataset.show; S.move = null; render(); $("#racks").scrollIntoView({ behavior: "smooth", block: "start" }); });
       out.querySelectorAll("[data-open]").forEach(b => b.onclick = () => openWine(b.dataset.open));
     } catch (er) {
       if (er && er.code === "cancelled") out.innerHTML = "";
@@ -1765,14 +1782,16 @@ async function importCave(file, msg) {
   let d; try { d = JSON.parse(await file.text()); } catch (e) { msg("Ce fichier n'est pas une sauvegarde lisible."); return; }
   if (!d || d.app !== "cave-a-vin") { msg("Ce fichier n'est pas une sauvegarde de Cave à vin."); return; }
   const map = {}; let ph = 0, phFail = 0;
+  const have = async id => { if (LOCAL) return BLOBS.has(id); try { return (await fetch(blobUrl(id))).ok; } catch (e) { return false; } };
   if (d.photos && S.assets) for (const [old, url] of Object.entries(d.photos)) {
+    if (await have(old)) { map[old] = old; ph++; continue; } // already in this cellar (same backup imported again)
     try { const b = await (await fetch(url)).blob(); map[old] = (await S.assets.upload(b, { type: b.type || "image/jpeg" })).id; ph++; } catch (e) { phFail++; }
     msg(`Import des photos… ${ph}/${Object.keys(d.photos).length}`);
   }
   let n = 0;
   for (const col of ["cellars", "racks", "wines", "drunk"]) for (const [id, v] of Object.entries(d[col] || {})) {
     const data = { ...v };
-    if (col === "wines") { const ls = (Array.isArray(v.labels) ? v.labels : v.label ? [v.label] : []).map(x => map[x]).filter(Boolean); data.labels = ls; data.label = ls[0] || ""; }
+    if (col === "wines") { const ls = (Array.isArray(v.labels) ? v.labels : v.label ? [v.label] : []).map(x => map[x] || x).filter(Boolean); data.labels = ls; data.label = ls[0] || ""; }
     await S.db.doc(col + "/" + id).set(data); n++;
     if (n % 20 === 0) msg(`Import… ${n} éléments`);
   }
